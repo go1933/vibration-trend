@@ -4,13 +4,14 @@
 Reads {"timestamps": [...], "values": [...]} (one JSON line), writes
 {"label": ..., "onset_time": ...}. Python 3.13 stdlib only, deterministic.
 
-Pipeline: floor/active split (dominant log gap, then a local rolling test) ->
-glitch flagging -> rules A/B -> binned max-split search (the biggest level
-change; binning keeps it fast even for 30000 readings) -> onset refinement
-by a two-piece fit (flat before, linear after) around the split -> confirmed
-change check -> shape from post-onset segment medians (step / sustained
-rise / spike recovery / no change) -> rule C (tail-only departure) when no
-confirmed change exists -> output.
+Pipeline: floor/active split (dominant log gap, guarded so a sustained
+low regime is not eaten as floor, then a local rolling test) -> glitch
+flagging -> rules A/B -> binned max-split search (the biggest level
+change; binning keeps it fast even for 30000 readings) -> onset walkback
++ conditional forward scan -> confirmed change check (post span, pre
+span) -> shape from post-onset segment medians (step / sustained rise /
+spike recovery / no change) -> dedicated sparse-spike detector, then
+rule C (tail-only departure) when no confirmed change exists -> output.
 """
 import json
 import math
@@ -28,10 +29,12 @@ def med(xs):
     return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
 
 
-def rule_c_or_nochange(clv, ct):
+def rule_c_or_nochange(clv, act_t, clean_pos):
     """No confirmed change. Rule C: a clear upward departure only at the
     very end, 2-5 elevated active readings, < 7 days from the departure
-    midpoint to the last active reading. Anything else is no change."""
+    midpoint to the last active reading. Anything else is no change.
+    Timestamps use the FULL active series (before glitch removal), per
+    spec; the elevated-reading count still excludes glitches."""
     m = len(clv)
     if m < 2:
         return "no_change", None
@@ -44,11 +47,41 @@ def rule_c_or_nochange(clv, ct):
             break
     if 2 <= run <= 5:
         first_el = m - run
-        last_pre_t = ct[first_el - 1] if first_el > 0 else ct[0]
-        mid = 0.5 * (last_pre_t + ct[first_el])
-        if ct[-1] - mid < 7:
+        p = clean_pos[first_el]
+        last_pre_t = act_t[p - 1] if p > 0 else act_t[0]
+        mid = 0.5 * (last_pre_t + act_t[p])
+        if act_t[-1] - mid < 7:
             return "insufficient_data", None
     return "no_change", None
+
+
+def spike_detect(clv, ct, base):
+    """Sparse genuine spike the binned split misses: >=3 consecutive
+    readings >1.5x baseline spanning >=2 days, with >=3 of the next 5
+    readings back within 1.3x baseline (recovery). The span/count/
+    recovery guards keep restart transients and 3-reading operating-level
+    clusters (dev-4: ~1.48x over 0.88 days) out."""
+    m = len(clv)
+    hi = base + L10(1.5)
+    lo = base + L10(1.3)
+    i = 0
+    while i < m:
+        if clv[i] > hi:
+            j = i
+            while j + 1 < m and clv[j + 1] > hi:
+                j += 1
+            if j - i + 1 >= 3 and ct[j] - ct[i] >= 2 and i >= 6:
+                tail = clv[j + 1: j + 6]
+                if len(tail) >= 3 and sum(1 for x in tail if x < lo) >= 3:
+                    pre_span = ct[i - 1] - ct[0] if i > 0 else 0.0
+                    post_n = m - i
+                    post_span = ct[-1] - ct[i] if post_n else 0.0
+                    if pre_span >= 8 and post_n >= 7 and post_span >= 10:
+                        return 0.5 * (ct[i - 1] + ct[i]) if i > 0 else ct[0]
+            i = j + 1
+        else:
+            i += 1
+    return None
 
 
 def solve(t, v):
@@ -71,8 +104,25 @@ def solve(t, v):
             # the upper group must be substantial: a 1-2 reading upper group
             # is a glitch, not the active level (else the split eats the series)
             if len(upper) >= 15 and g1 >= 1.5 * max(g2, 1e-9) and lv[order[k1]] < med(upper) - L10(2):
-                for k in range(k1 + 1):
-                    floor[order[k]] = True
+                # guard: the lower group must look like inactive floor, not a
+                # sustained low operating regime that steps up. A clean
+                # low->high temporal split with equal density is a step, not
+                # floor. Floor is accepted when the groups' time ranges
+                # overlap (interleaved, or a stretch bounded by active
+                # readings) or the lower group is sparsely sampled
+                # (inactive logging), as in dev-3's floor at the start.
+                lo_t = sorted(t[i] for i in order[: k1 + 1])
+                hi_t = sorted(t[i] for i in order[k1 + 1:])
+
+                def med_gap(ts):
+                    d = [ts[j + 1] - ts[j] for j in range(len(ts) - 1)]
+                    return med(d) if d else 0.0
+
+                overlap = hi_t[0] < lo_t[-1] and hi_t[-1] > lo_t[0]
+                sparse = med_gap(lo_t) > 3 * max(med_gap(hi_t), 1e-9)
+                if overlap or sparse:
+                    for k in range(k1 + 1):
+                        floor[order[k]] = True
         # ---- local floor: far below the centred rolling median ----
         for _ in range(2):
             idx = [i for i in range(n) if not floor[i]]
@@ -106,6 +156,23 @@ def solve(t, v):
         clv = [lv[i] for i in clean]
         ct = [t[i] for i in clean]
         m = len(clean)
+        # full active timestamps + each clean reading's position in them
+        # (Rule C's time calculations use these, per spec)
+        act_t = [t[i] for i in act]
+        _pos = {idx: p for p, idx in enumerate(act)}
+        clean_pos = [_pos[i] for i in clean]
+        # ---- baseline: median of the first 10 clean readings, with one
+        # early level-shift correction: if the next window sits >15% higher
+        # AND the window after that is flat, the shift is real (an early
+        # level change, not the rise itself) and the new level is the
+        # baseline. (The pre-split median is unusable: for a rise the split
+        # lands mid-rise, so it is already elevated.)
+        base = med(clv[:10])
+        if m >= 30:
+            w2 = med(clv[10:20])
+            w3 = med(clv[20:30])
+            if w2 > base + L10(1.15) and w3 <= w2 + L10(1.15):
+                base = w2
         # ---- binned max-split search: biggest before/after median diff ----
         nb = min(120, max(20, m // 5))
         per = max(1, m // nb)
@@ -129,23 +196,15 @@ def solve(t, v):
             if best is None or sc > best[0]:
                 best = (sc, bi, mb)
         if best is None or best[0] <= L10(1.2):
-            return rule_c_or_nochange(clv, ct)
+            sp = spike_detect(clv, ct, base)
+            if sp is not None:
+                onset = min(max(sp, t[0]), t[-1])
+                return "spike_recovery", onset
+            return rule_c_or_nochange(clv, act_t, clean_pos)
         sc, bi, mb = best
         # split reading index: first reading of bin bi
         split_idx = min(m - 1, bi * per)
         # ---- onset walkback: last reading at baseline before the split ----
-        # baseline = median of the first 10 clean readings, with one early
-        # level-shift correction: if the next window sits >15% higher AND
-        # the window after that is flat, the shift is real (an early level
-        # change, not the rise itself) and the new level is the baseline.
-        # (The pre-split median is unusable: for a rise the split lands
-        # mid-rise, so it is already elevated.)
-        base = med(clv[:10])
-        if m >= 30:
-            w2 = med(clv[10:20])
-            w3 = med(clv[20:30])
-            if w2 > base + L10(1.15) and w3 <= w2 + L10(1.15):
-                base = w2
         thr = base + L10(1.12)
         on = split_idx
         while on > 0 and clv[on - 1] > thr:
@@ -173,7 +232,13 @@ def solve(t, v):
         # couple of days late, so a strict 14d would reject real changes)
         post = [i for i in range(m) if ct[i] >= onset]
         if len(post) < 7 or ct[post[-1]] - ct[post[0]] < 10:
-            return rule_c_or_nochange(clv, ct)
+            return rule_c_or_nochange(clv, act_t, clean_pos)
+        # ---- and >=6 pre-onset readings spanning >=8d (spec: >=6 spanning
+        # >=10d true; 8d allows for a late onset estimate, which overstates
+        # the pre span). Catches splits at the very start of the series.
+        pre_idx = [i for i in range(m) if ct[i] < onset]
+        if len(pre_idx) < 6 or ct[pre_idx[-1]] - ct[pre_idx[0]] < 8:
+            return rule_c_or_nochange(clv, act_t, clean_pos)
         # ---- shape from post-onset segment medians ----
         on = post[0]
         pre = clv[:on]
